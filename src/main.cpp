@@ -4,6 +4,10 @@
 // mod menu se 3-3 extra keys set karne deta hai. Key dabane par asli mouse click
 // jaisa MotionEvent game ki Activity ko bheja jata hai.
 //
+// v1.1.0: AutoClicker add kiya. Mod menu me 2 keybinds: "Auto Left Click" aur
+// "Auto Right Click". Key dabake rakho = 10-13 CPS (random) se auto click.
+// Chodo = ruk jata hai.
+//
 // Ye mod game ke signatures/hooks use NAHI karta, isliye Minecraft update se
 // kam tootta hai. Sirf launcher ke Java classes aur pl::input API par nirbhar hai.
 
@@ -27,6 +31,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <random>
 #include <set>
 #include <string>
 #include <string_view>
@@ -37,8 +42,8 @@ namespace multikey {
 // package_mcmod.py manifest ke liye in 4 lines ko padhta hai. Format mat badalna.
 inline constexpr std::string_view Name = "MultiKey";
 inline constexpr std::string_view Author = "KrishGZX";
-inline constexpr std::string_view Description = "Extra keys for attack/destroy and use/place.";
-inline constexpr std::string_view Version = "1.0.0";
+inline constexpr std::string_view Description = "Extra keys for attack/destroy and use/place, plus auto clicker.";
+inline constexpr std::string_view Version = "1.1.0";
 
 namespace {
 
@@ -48,6 +53,16 @@ constexpr const char* kAttackKeyNames[3] = {"attackDestroyKey1", "attackDestroyK
 constexpr const char* kUseKeyNames[3] = {"usePlaceKey1", "usePlaceKey2", "usePlaceKey3"};
 constexpr const char* kAttackLabels[3] = {"Attack Destroy Key 1", "Attack Destroy Key 2", "Attack Destroy Key 3"};
 constexpr const char* kUseLabels[3] = {"Use Place Key 1", "Use Place Key 2", "Use Place Key 3"};
+
+// Auto clicker keybinds (hold karke rakho)
+constexpr const char* kAutoLeftKeyName = "autoLeftClickKey";
+constexpr const char* kAutoRightKeyName = "autoRightClickKey";
+constexpr const char* kAutoLeftLabel = "Auto Left Click (hold)";
+constexpr const char* kAutoRightLabel = "Auto Right Click (hold)";
+
+// Auto clicker speed: har click par random CPS is range me se
+constexpr double kMinCps = 10.0;
+constexpr double kMaxCps = 13.0;
 
 constexpr jint kActionDown = 0;
 constexpr jint kActionUp = 1;
@@ -102,9 +117,19 @@ private:
         bool injectedDown = false;
     };
 
+    struct AutoClick {
+        int button = 0;
+        int key = 0;
+        bool keyHeld = false;            // sirf m_mutex ke andar use hota hai
+        std::atomic_bool active{false};  // worker thread ko batata hai chalna hai ya nahi
+        std::atomic<int> generation{0};  // purana thread nayi press par khud band ho jaye
+    };
+
     MultiKey() {
         m_attack.button = 1;
         m_use.button = 2;
+        m_autoLeft.button = 1;
+        m_autoRight.button = 2;
     }
 
     static bool launcherContext();
@@ -116,6 +141,8 @@ private:
     void saveConfigFile();
     bool tryRegisterMenu();
     void startMenuRetry();
+    bool onAutoKey(AutoClick& ac, bool isDown);
+    void autoClickLoop(AutoClick& ac, int generation);
 
     JavaVM* m_vm = nullptr;
     std::string m_modId;
@@ -123,8 +150,10 @@ private:
 
     Action m_attack;
     Action m_use;
+    AutoClick m_autoLeft;
+    AutoClick m_autoRight;
     std::mutex m_mutex;
-    long long m_downTime = 0;
+    std::atomic<long long> m_downTimes[3]{}; // index = button (1 left, 2 right)
 
     std::atomic_bool m_inLauncher{false};
     std::atomic_bool m_running{false};
@@ -292,6 +321,10 @@ void MultiKey::setConfigValue(std::string_view key, std::string_view value) {
         const std::string text(value);
         if (key == kOnlyInGameplayKey) {
             m_onlyInGameplay = (text == "true");
+        } else if (key == kAutoLeftKeyName) {
+            m_autoLeft.key = parseKey(text);
+        } else if (key == kAutoRightKeyName) {
+            m_autoRight.key = parseKey(text);
         } else {
             for (int i = 0; i < 3; ++i) {
                 if (key == kAttackKeyNames[i]) m_attack.keys[i] = parseKey(text);
@@ -307,20 +340,24 @@ bool MultiKey::tryRegisterMenu() {
 
     std::array<int, 3> attack{};
     std::array<int, 3> use{};
+    int autoLeft = 0;
+    int autoRight = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         attack = m_attack.keys;
         use = m_use.keys;
+        autoLeft = m_autoLeft.key;
+        autoRight = m_autoRight.key;
     }
 
     pl::modmenu::ModuleBuilder builder(std::string(kModuleId), "MultiKey");
-    builder.description("Extra keys for attack/destroy and use/place.")
-            .modId(m_modId)
-            .defaultEnabled(m_moduleEnabled.load())
-            .hideInHudEditor(true)
-            .onToggle(onToggleCallback)
-            .onConfigChanged(onConfigCallback)
-            .onKeybind(onKeybindCallback);
+    builder.description("Extra keys for attack/destroy and use/place, plus auto clicker (10-13 CPS).")
+        .modId(m_modId)
+        .defaultEnabled(m_moduleEnabled.load())
+        .hideInHudEditor(true)
+        .onToggle(onToggleCallback)
+        .onConfigChanged(onConfigCallback)
+        .onKeybind(onKeybindCallback);
 
     for (int i = 0; i < 3; ++i) {
         builder.config(kAttackKeyNames[i], kAttackLabels[i], pl::modmenu::ConfigType::Keybind,
@@ -330,6 +367,10 @@ bool MultiKey::tryRegisterMenu() {
         builder.config(kUseKeyNames[i], kUseLabels[i], pl::modmenu::ConfigType::Keybind,
                        std::to_string(use[i]), "", "", "");
     }
+    builder.config(kAutoLeftKeyName, kAutoLeftLabel, pl::modmenu::ConfigType::Keybind,
+                   std::to_string(autoLeft), "", "", "");
+    builder.config(kAutoRightKeyName, kAutoRightLabel, pl::modmenu::ConfigType::Keybind,
+                   std::to_string(autoRight), "", "", "");
     builder.config(kOnlyInGameplayKey, "Only In Gameplay", pl::modmenu::ConfigType::Toggle,
                    m_onlyInGameplay.load() ? "true" : "false", "", "", "");
 
@@ -371,6 +412,12 @@ void MultiKey::loadConfigFile() {
                 m_use.keys[i] = std::max(0, j[kUseKeyNames[i]].get<int>());
             }
         }
+        if (j.contains(kAutoLeftKeyName) && j[kAutoLeftKeyName].is_number_integer()) {
+            m_autoLeft.key = std::max(0, j[kAutoLeftKeyName].get<int>());
+        }
+        if (j.contains(kAutoRightKeyName) && j[kAutoRightKeyName].is_number_integer()) {
+            m_autoRight.key = std::max(0, j[kAutoRightKeyName].get<int>());
+        }
     } catch (...) {
         logger().error("MultiKey: config.json could not be read, using defaults");
     }
@@ -387,6 +434,8 @@ void MultiKey::saveConfigFile() {
             j[kAttackKeyNames[i]] = m_attack.keys[i];
             j[kUseKeyNames[i]] = m_use.keys[i];
         }
+        j[kAutoLeftKeyName] = m_autoLeft.key;
+        j[kAutoRightKeyName] = m_autoRight.key;
     }
     std::error_code ec;
     std::filesystem::create_directories(m_configPath.parent_path(), ec);
@@ -418,9 +467,71 @@ bool MultiKey::gameplayScreen() {
     return hud && !call(J.menuOpen) && !call(J.pauseOpen);
 }
 
+bool MultiKey::onAutoKey(AutoClick& ac, bool isDown) {
+    if (!isDown) {
+        // Release hamesha process karo, warna auto click atak jayega
+        if (!ac.keyHeld) return false;
+        ac.keyHeld = false;
+        ac.active = false;
+        return true;
+    }
+
+    if (ac.keyHeld) return true; // auto-repeat, ignore
+
+    // Band ho ya chat/inventory/menu khula ho to key ko normal chalne do
+    if (!m_running || !m_moduleEnabled || !gameplayScreen()) return false;
+
+    ac.keyHeld = true;
+    ac.active = true;
+    const int gen = ++ac.generation;
+    std::thread([this, &ac, gen] { autoClickLoop(ac, gen); }).detach();
+    return true;
+}
+
+void MultiKey::autoClickLoop(AutoClick& ac, int generation) {
+    // Is background thread ko JVM se attach karna zaroori hai (inject/gameplayScreen GetEnv use karte hain)
+    bool attached = false;
+    if (m_vm) {
+        JNIEnv* env = nullptr;
+        if (m_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+            attached = (m_vm->AttachCurrentThread(&env, nullptr) == JNI_OK);
+        }
+    }
+
+    std::mt19937 rng{std::random_device{}()};
+    std::uniform_real_distribution<double> cpsDist(kMinCps, kMaxCps);
+    std::uniform_int_distribution<int> holdDist(20, 35); // ms, click kitni der dabi rahe
+
+    auto alive = [&] {
+        return ac.active.load() && ac.generation.load() == generation && m_running.load() && m_moduleEnabled.load();
+    };
+
+    while (alive()) {
+        const auto start = std::chrono::steady_clock::now();
+        const double cps = cpsDist(rng);
+        const auto interval = std::chrono::microseconds(static_cast<long long>(1000000.0 / cps));
+
+        if (gameplayScreen()) {
+            inject(ac.button, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(holdDist(rng)));
+            inject(ac.button, false); // down gaya to up hamesha jayega
+        }
+
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        if (elapsed < interval) std::this_thread::sleep_for(interval - elapsed);
+    }
+
+    if (attached) m_vm->DetachCurrentThread();
+}
+
 bool MultiKey::onKey(int keyCode, bool isDown) {
     if (keyCode <= 0) return false;
     std::lock_guard<std::mutex> lock(m_mutex);
+
+    // Auto clicker keys pehle check hote hain
+    for (AutoClick* ac : {&m_autoLeft, &m_autoRight}) {
+        if (ac->key > 0 && ac->key == keyCode) return onAutoKey(*ac, isDown);
+    }
 
     Action* action = nullptr;
     for (Action* candidate : {&m_attack, &m_use}) {
@@ -464,10 +575,14 @@ void MultiKey::releaseAll() {
             inject(action->button, false);
         }
     }
+    for (AutoClick* ac : {&m_autoLeft, &m_autoRight}) {
+        ac->keyHeld = false;
+        ac->active = false; // worker thread khud ruk jayega
+    }
 }
 
 bool MultiKey::inject(int button, bool down) {
-    if (!J.ready || !m_vm) return false;
+    if (!J.ready || !m_vm || button < 1 || button > 2) return false;
 
     JNIEnv* env = nullptr;
     if (m_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK || !env) return false;
@@ -514,11 +629,12 @@ bool MultiKey::inject(int button, bool down) {
         env->SetObjectArrayElement(coordsArray, 0, coord);
 
         const jlong now = env->CallStaticLongMethod(J.clock, J.uptime);
-        if (down) m_downTime = now;
+        if (down) m_downTimes[button] = now; // har button ka apna downTime (left/right auto clicker saath chal sakte hain)
+        const jlong downTime = static_cast<jlong>(m_downTimes[button].load());
 
         auto send = [&](jint action, jint buttonState, jint actionButton, bool generic) -> bool {
             jobject event = env->CallStaticObjectMethod(J.motion, J.obtain,
-                static_cast<jlong>(m_downTime), now, action, 1, propsArray, coordsArray,
+                downTime, now, action, 1, propsArray, coordsArray,
                 0, buttonState, 1.0f, 1.0f, 0, 0, kSourceMouse, 0);
             if (failed() || !event) return false;
             if (J.setActionButton && actionButton != 0) {
